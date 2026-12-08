@@ -3,6 +3,8 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using MilkiBotFramework.Connecting;
 using MilkiBotFramework.Messaging;
 using MilkiBotFramework.Messaging.RichMessages;
@@ -13,17 +15,46 @@ using MilkiBotFramework.Platforms.QQ.ObjectStore;
 
 namespace MilkiBotFramework.Platforms.QQ.Connecting;
 
-public class QApi : IPlatformMessageApi, IQGroupMemberApi
+public partial class QApi : IPlatformMessageApi, IQGroupMemberApi
 {
-    private readonly LightHttpClient _lightHttpClient;
-    private readonly IObjectStorageProvider _objectStorageProvider;
+    private readonly IQApiTransport _transport;
+    private readonly IObjectStorageProvider? _objectStorageProvider;
+    private readonly QRichMessageOptions _richOptions;
+    private readonly ILogger<QApi> _logger;
     private readonly ConditionalWeakTable<MessageContext, ReplySequence> _replySequences = new();
 
     public QApi(LightHttpClient lightHttpClient, IObjectStorageProvider objectStorageProvider, QApiConnector connector)
+        : this(lightHttpClient, connector, botOptions: null, objectStorageProvider: objectStorageProvider)
     {
-        _lightHttpClient = lightHttpClient;
+    }
+
+    public QApi(
+        LightHttpClient lightHttpClient,
+        QApiConnector connector,
+        QQBotOptions? botOptions,
+        IObjectStorageProvider? objectStorageProvider = null,
+        ILogger<QApi>? logger = null)
+        : this(
+            new DefaultQApiTransport(lightHttpClient, connector),
+            connector,
+            botOptions,
+            objectStorageProvider,
+            logger)
+    {
+    }
+
+    internal QApi(
+        IQApiTransport transport,
+        QApiConnector? connector,
+        QQBotOptions? botOptions = null,
+        IObjectStorageProvider? objectStorageProvider = null,
+        ILogger<QApi>? logger = null)
+    {
+        _transport = transport;
+        Connector = connector!;
         _objectStorageProvider = objectStorageProvider;
-        Connector = connector;
+        _richOptions = botOptions?.RichMessageOptions ?? new QRichMessageOptions();
+        _logger = logger ?? NullLogger<QApi>.Instance;
     }
 
     public string PlatformId => PlatformIds.Qq;
@@ -94,7 +125,7 @@ public class QApi : IPlatformMessageApi, IQGroupMemberApi
         ArgumentException.ThrowIfNullOrWhiteSpace(groupOpenId);
         ArgumentException.ThrowIfNullOrWhiteSpace(memberOpenId);
 
-        var url = $"https://{Connector.Host}/v2/groups/{Uri.EscapeDataString(groupOpenId)}/members/{Uri.EscapeDataString(memberOpenId)}";
+        var url = $"https://{_transport.Host}/v2/groups/{Uri.EscapeDataString(groupOpenId)}/members/{Uri.EscapeDataString(memberOpenId)}";
         var result = await GetAsync(url, null, cancellationToken);
         var member = QMemberRoleParser.ParseGroupMember(result);
         if (member == null)
@@ -127,7 +158,7 @@ public class QApi : IPlatformMessageApi, IQGroupMemberApi
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(groupOpenId);
 
-        var url = $"https://{Connector.Host}/v2/groups/{Uri.EscapeDataString(groupOpenId)}/members";
+        var url = $"https://{_transport.Host}/v2/groups/{Uri.EscapeDataString(groupOpenId)}/members";
         var queries = string.IsNullOrEmpty(cursor)
             ? null
             : new Dictionary<string, string> { ["cursor"] = cursor };
@@ -198,7 +229,7 @@ public class QApi : IPlatformMessageApi, IQGroupMemberApi
         }
 
         var (imageMessages, text) = richMessage == null ? (new List<IRichMessage>(), message) : await PrepareMessagesAsync(richMessage);
-        var targetUrl = $"https://{Connector.Host}/v2/{entityType}/{Uri.EscapeDataString(entityId)}";
+        var targetUrl = $"https://{_transport.Host}/v2/{entityType}/{Uri.EscapeDataString(entityId)}";
         var messageUrl = $"{targetUrl}/messages";
 
         if (imageMessages.Count == 0)
@@ -215,26 +246,9 @@ public class QApi : IPlatformMessageApi, IQGroupMemberApi
         {
             cancellationToken.ThrowIfCancellationRequested();
             var imageMessage = imageMessages[i];
-            var imageUrl = imageMessage switch
-            {
-                MemoryImage memoryImage => await _objectStorageProvider.UploadImage(memoryImage.ImageSource, memoryImage.ImageEncodingOptions),
-                LinkImage linkImage => linkImage.Uri,
-                FileImage fileImage => await _objectStorageProvider.UploadImage(fileImage.Path),
-                _ => throw new ArgumentOutOfRangeException(nameof(imageMessage), imageMessage.GetType(), null)
-            };
-
-            var uploadRequest = new
-            {
-                file_type = 1,
-                url = imageUrl,
-                srv_send_msg = false
-            };
-            var uploadResult = await PostAsync($"{targetUrl}/files", uploadRequest, cancellationToken);
-            var fileInfo = uploadResult["file_info"]?.GetValue<string>();
-            if (string.IsNullOrWhiteSpace(fileInfo))
-            {
-                throw new QApiException("QQ 富媒体上传响应缺少 file_info", null);
-            }
+            var (uploadResultJson, fileInfo) = imageMessage is LinkImage linkImage
+                ? await UploadByUrlAsync(targetUrl, QMediaFileType.Image, linkImage.Uri, cancellationToken)
+                : await UploadLocalImageForFilesAsync(targetUrl, imageMessage, cancellationToken);
 
             var request = new JsonObject
             {
@@ -248,7 +262,7 @@ public class QApi : IPlatformMessageApi, IQGroupMemberApi
 
             AddReplyFields(request, replyContext, messageId);
             var sendResult = await PostAsync(messageUrl, request, cancellationToken);
-            sb.AppendLine(uploadResult.ToJsonString());
+            sb.AppendLine(uploadResultJson);
             sb.AppendLine(sendResult.ToJsonString());
         }
 
@@ -267,22 +281,42 @@ public class QApi : IPlatformMessageApi, IQGroupMemberApi
     private async Task<JsonObject> GetAsync(string url, IReadOnlyDictionary<string, string>? queries, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var headers = new Dictionary<string, string> { ["Authorization"] = await Connector.GetAuthorizationAsync(cancellationToken) };
-        var (statusCode, body) = await _lightHttpClient.HttpGetOnceAsync(url, queries, headers, cancellationToken);
+        var headers = await BuildAuthHeadersAsync(cancellationToken);
+        var (statusCode, body) = await _transport.GetAsync(url, queries, headers, cancellationToken);
         return ParseResponse(statusCode, body);
     }
 
     private async Task<JsonObject> PostAsync(string url, object request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var headers = new Dictionary<string, string> { ["Authorization"] = await Connector.GetAuthorizationAsync(cancellationToken) };
-        var (statusCode, body) = await _lightHttpClient.HttpPostOnceAsync(url, request, headers, cancellationToken);
+        var headers = await BuildAuthHeadersAsync(cancellationToken);
+        var (statusCode, body) = await _transport.PostAsync(url, request, headers, cancellationToken);
         return ParseResponse(statusCode, body);
+    }
+
+    private async Task<JsonObject> DeleteAsync(string url, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var headers = await BuildAuthHeadersAsync(cancellationToken);
+        var (statusCode, body) = await _transport.DeleteAsync(url, headers, cancellationToken);
+        return ParseResponse(statusCode, body);
+    }
+
+    private async Task<Dictionary<string, string>> BuildAuthHeadersAsync(CancellationToken cancellationToken)
+    {
+        return new Dictionary<string, string>
+        {
+            ["Authorization"] = await _transport.GetAuthorizationAsync(cancellationToken)
+        };
     }
 
     private static JsonObject ParseResponse(HttpStatusCode statusCode, string body)
     {
         var success = (int)statusCode is >= 200 and < 300;
+        if (success && string.IsNullOrWhiteSpace(body))
+        {
+            return new JsonObject();
+        }
 
         JsonObject? result;
         try
@@ -294,10 +328,15 @@ public class QApi : IPlatformMessageApi, IQGroupMemberApi
             result = null;
         }
 
-        var code = result?["code"]?.ToString();
+        var code = result?["err_code"]?.ToString() ?? result?["code"]?.ToString();
         if (!success || code is not (null or "0"))
         {
-            throw new QApiException(code ?? $"HTTP {(int)statusCode}", result?["message"]?.ToString() ?? body, statusCode);
+            var traceId = result?["trace_id"]?.ToString();
+            throw new QApiException(
+                code ?? $"HTTP {(int)statusCode}",
+                result?["message"]?.ToString() ?? body,
+                statusCode,
+                traceId);
         }
 
         return result ?? throw new QApiException("QQ API 响应格式无效", null, statusCode);

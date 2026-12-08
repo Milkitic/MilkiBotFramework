@@ -15,4 +15,7 @@ public class QConnection
     
     [Description("回调路径")]
     public string? CallbackPath { get; set; }
+
+    [Description("自定义 API 域名（留空则使用官方默认 api.bot.qq.com / sandbox.api.sgroup.qq.com）")]
+    public string? ApiHost { get; set; }
 }

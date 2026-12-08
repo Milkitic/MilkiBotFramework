@@ -100,11 +100,16 @@ public class QApiConnector : AspnetcoreConnector, IPlatformConnector
 
 internal static class QApiTokenHelper
 {
-    private const string ProductHost = "api.sgroup.qq.com";
+    private const string ProductHost = "api.bot.qq.com";
     private const string SandboxHost = "sandbox.api.sgroup.qq.com";
 
     public static string GetHost(QConnection connection)
     {
+        if (!string.IsNullOrWhiteSpace(connection.ApiHost))
+        {
+            return connection.ApiHost.Trim();
+        }
+
         return connection.IsDevelopment ? SandboxHost : ProductHost;
     }
 

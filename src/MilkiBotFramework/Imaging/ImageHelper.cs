@@ -22,6 +22,13 @@ public static class ImageHelper
 
     public static ImageType GetKnownImageType(ReadOnlySpan<byte> data)
     {
+        if (data.Length >= 12 &&
+            data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46 &&
+            data[8] == 0x57 && data[9] == 0x45 && data[10] == 0x42 && data[11] == 0x50)
+        {
+            return ImageType.Webp;
+        }
+
         foreach (var (imageType, bytes) in KnownFileHeaders)
         {
             if (data.Length < bytes.Length) continue;

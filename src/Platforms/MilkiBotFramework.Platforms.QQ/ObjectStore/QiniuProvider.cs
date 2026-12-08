@@ -150,8 +150,6 @@ public class QiniuProvider : IObjectStorageProvider
         var protocol = _options.CustomUseSSL ? "https" : "http";
         string domain = $"{protocol}://{_options.CustomEndpoint}";
         string key = $"{objectName}";
-        string privateUrl = DownloadManager.CreatePrivateUrl(_mac, domain, key, 3600);
-        _logger.LogDebug($"Successfully got temporary download link: {privateUrl}");
-        return privateUrl;
+        return DownloadManager.CreatePrivateUrl(_mac, domain, key, 3600);
     }
 }

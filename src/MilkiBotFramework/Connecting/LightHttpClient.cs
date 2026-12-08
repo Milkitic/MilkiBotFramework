@@ -168,6 +168,34 @@ public class LightHttpClient
     }
 
     /// <summary>
+    /// 发送一次 DELETE 并返回状态码和响应正文。
+    /// </summary>
+    public async Task<(HttpStatusCode StatusCode, string Body)> HttpDeleteOnceAsync(string url,
+        IReadOnlyDictionary<string, string>? headers = null, CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Delete, url);
+        AddHeaders(request, headers);
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        return (response.StatusCode, await response.Content.ReadAsStringAsync(cancellationToken));
+    }
+
+    /// <summary>
+    /// 发送一次二进制 PUT（如对象存储预签名直传）并返回状态码、ETag 及响应正文。
+    /// </summary>
+    public async Task<(HttpStatusCode StatusCode, string? ETag, string Body)> HttpPutBinaryOnceAsync(string url,
+        ReadOnlyMemory<byte> payload, string contentType,
+        IReadOnlyDictionary<string, string>? headers = null, CancellationToken cancellationToken = default)
+    {
+        using var content = new ReadOnlyMemoryContent(payload);
+        content.Headers.ContentType = new MediaTypeHeaderValue(contentType);
+        using var request = new HttpRequestMessage(HttpMethod.Put, url) { Content = content };
+        AddHeaders(request, headers);
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        var etag = response.Headers.ETag?.Tag;
+        return (response.StatusCode, etag, await response.Content.ReadAsStringAsync(cancellationToken));
+    }
+
+    /// <summary>
     /// PUT.
     /// </summary>
     /// <param name="url">Http uri.</param>

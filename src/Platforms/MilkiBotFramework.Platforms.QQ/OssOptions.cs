@@ -11,9 +11,21 @@ public class OssOptions
     public string CustomEndpoint { get; set; } = "min.io";
     // ReSharper disable once InconsistentNaming
     public bool CustomUseSSL { get; set; } = true;
+
+    /// <summary>
+    /// 判断是否已配置有效的 OSS 凭据。
+    /// </summary>
+    public bool IsConfigured()
+    {
+        return OssType != OssType.None &&
+               !string.IsNullOrWhiteSpace(AccessKey) &&
+               !string.IsNullOrWhiteSpace(SecretKey) &&
+               !string.IsNullOrWhiteSpace(BucketName) &&
+               !string.IsNullOrWhiteSpace(CustomEndpoint);
+    }
 }
 
 public enum OssType
 {
-    MinIO, Qiniu
+    MinIO, Qiniu, None
 }

@@ -38,6 +38,11 @@ public static class BotBuilderExtensions
         builder
             .ConfigureServices(k =>
             {
+                if (!ossOptions.IsConfigured())
+                {
+                    return;
+                }
+
                 if (ossOptions.OssType == OssType.MinIO)
                 {
                     k.AddSingleton<IObjectStorageProvider, MinIOProvider>();
