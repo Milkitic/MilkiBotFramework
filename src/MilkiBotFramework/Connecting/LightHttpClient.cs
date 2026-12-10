@@ -168,6 +168,18 @@ public class LightHttpClient
     }
 
     /// <summary>
+    /// 发送一次 JSON PUT 并返回状态码和响应正文。
+    /// </summary>
+    public async Task<(HttpStatusCode StatusCode, string Body)> HttpPutOnceAsync(string url, object? body,
+        IReadOnlyDictionary<string, string>? headers = null, CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Put, url) { Content = CreateJsonContent(body) };
+        AddHeaders(request, headers);
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        return (response.StatusCode, await response.Content.ReadAsStringAsync(cancellationToken));
+    }
+
+    /// <summary>
     /// 发送一次 DELETE 并返回状态码和响应正文。
     /// </summary>
     public async Task<(HttpStatusCode StatusCode, string Body)> HttpDeleteOnceAsync(string url,

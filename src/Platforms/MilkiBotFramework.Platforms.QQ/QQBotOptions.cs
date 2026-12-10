@@ -16,19 +16,34 @@ public class QQBotOptions : BotOptions
     // ReSharper disable once InconsistentNaming
     public OssOptions OssOptions { get; set; } = new();
 
-    [Description("QQ 图片上传设置")]
+    [Description("QQ 富文本与媒体发送设置")]
     public QRichMessageOptions RichMessageOptions { get; set; } = new();
 }
 
 /// <summary>
-/// QQ 图片上传配置。
+/// QQ 富文本与图片上传配置。
 /// </summary>
 public class QRichMessageOptions
 {
     /// <summary>
+    /// 是否为普通图文消息启用自动 Markdown 转换。默认关闭，可用 <c>Markdown</c> 显式发送。
+    /// </summary>
+    public bool AutoMarkdownMixedMessage { get; set; }
+
+    /// <summary>
+    /// 自动转换的 Markdown 遇到权限、格式或素材限制时，是否回退到原生富媒体发送。
+    /// </summary>
+    public bool FallbackToMediaWhenMarkdownRejected { get; set; } = true;
+
+    /// <summary>
     /// 图片上传策略。默认为原生上传优先、OSS 作为可选兜底。
     /// </summary>
     public QImageUploadStrategy ImageUploadStrategy { get; set; } = QImageUploadStrategy.NativeFirst;
+
+    /// <summary>
+    /// Markdown 消息是否默认开启 <c>force_verify_image_resource</c>（图片转存失败时阻断发送并返回错误）。
+    /// </summary>
+    public bool ForceVerifyMarkdownImageResource { get; set; } = false;
 
     /// <summary>
     /// 使用 <c>/v2/media-images</c> 素材管理达到 100 张上限（错误码 40035007）时，是否自动清理最早的图片后重试。默认关闭。

@@ -42,7 +42,7 @@ public sealed class PluginRuntime
     public async Task HandleMessageAsync(MessageContext messageContext)
     {
         var messageType = messageContext.MessageIdentity?.MessageType;
-        if (messageType is MessageType.Private or MessageType.Channel)
+        if (!messageContext.IsNotice && messageType is (MessageType.Private or MessageType.Channel))
         {
             await HandleTextMessageAsync(messageContext);
             return;

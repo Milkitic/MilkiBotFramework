@@ -34,6 +34,7 @@ public class QDispatcher : DispatcherBase<QMessageContext>
                && (rawJson.Contains("GROUP_AT_MESSAGE_CREATE", StringComparison.Ordinal)
                    || rawJson.Contains("GROUP_MESSAGE_CREATE", StringComparison.Ordinal)
                    || rawJson.Contains("C2C_MESSAGE_CREATE", StringComparison.Ordinal)
+                   || rawJson.Contains("INTERACTION_CREATE", StringComparison.Ordinal)
                    || rawJson.Contains("GROUP_ADD_ROBOT", StringComparison.Ordinal)
                    || rawJson.Contains("GROUP_DEL_ROBOT", StringComparison.Ordinal)
                    || rawJson.Contains("FRIEND_ADD", StringComparison.Ordinal)
@@ -80,12 +81,15 @@ public class QDispatcher : DispatcherBase<QMessageContext>
                         return TryPopulateGroupMessageContext(messageContext, dProp, out failureReason);
                     case "C2C_MESSAGE_CREATE":
                         return TryPopulateC2CMessageContext(messageContext, dProp, out failureReason);
+                    case "INTERACTION_CREATE":
+                        return TryPopulateInteractionContext(messageContext, dProp, out failureReason);
                     case "GROUP_ADD_ROBOT":
                     case "GROUP_DEL_ROBOT":
                     case "FRIEND_ADD":
                     case "FRIEND_DEL":
                         messageContext.MessageIdentity = MessageIdentity.NoticeMessage;
                         messageContext.MessageId = TryGetOptionalString(rootElement, "id");
+                        messageContext.UnionGroupOpenId = TryGetOptionalString(dProp, "union_group_openid");
                         messageContext.RawMessage = string.Empty;
                         messageContext.TextMessage = string.Empty;
                         messageContext.ReceivedTime = ParseTimestampOrDefault(dProp, DateTimeOffset.Now);
@@ -147,6 +151,11 @@ public class QDispatcher : DispatcherBase<QMessageContext>
 
         messageContext.AuthorUsername = TryGetOptionalString(authorProp, "username");
         messageContext.AuthorMemberNickname = TryGetOptionalString(authorProp, "member_nickname");
+        messageContext.AuthorAvatar = TryGetOptionalString(authorProp, "avatar");
+        messageContext.AuthorUnionOpenId = TryGetOptionalString(authorProp, "union_openid");
+        messageContext.UnionGroupOpenId = TryGetOptionalString(dProp, "union_group_openid");
+
+        PopulateRichFields(messageContext, dProp);
 
         messageContext.MessageIdentity = new MessageIdentity(groupId, MessageType.Channel);
         messageContext.RawMessage = content;
@@ -187,6 +196,11 @@ public class QDispatcher : DispatcherBase<QMessageContext>
         var timestamp = ParseTimestampOrDefault(dProp, DateTimeOffset.Now);
 
         messageContext.AuthorUsername = TryGetOptionalString(authorProp, "username");
+        messageContext.AuthorAvatar = TryGetOptionalString(authorProp, "avatar");
+        messageContext.AuthorUnionOpenId = TryGetOptionalString(authorProp, "union_openid");
+
+        PopulateRichFields(messageContext, dProp);
+
         messageContext.MessageIdentity = new MessageIdentity(userId, MessageType.Private);
         messageContext.RawMessage = content;
         messageContext.MessageUserIdentity = new MessageUserIdentity(messageContext.MessageIdentity, userId);
@@ -194,6 +208,241 @@ public class QDispatcher : DispatcherBase<QMessageContext>
         messageContext.MessageId = messageId;
         messageContext.TextMessage = content;
         return true;
+    }
+
+    private static bool TryPopulateInteractionContext(QMessageContext messageContext,
+        JsonElement dProp,
+        out string? failureReason)
+    {
+        failureReason = null;
+        var interactionId = TryGetOptionalString(dProp, "id");
+        if (string.IsNullOrWhiteSpace(interactionId))
+        {
+            failureReason = "missing-interaction-id";
+            return false;
+        }
+
+        var scene = TryGetOptionalString(dProp, "scene");
+        var groupOpenId = TryGetOptionalString(dProp, "group_openid");
+        var groupMemberOpenId = TryGetOptionalString(dProp, "group_member_openid");
+        var userOpenId = TryGetOptionalString(dProp, "user_openid");
+        var guildId = TryGetOptionalString(dProp, "guild_id");
+        var channelId = TryGetOptionalString(dProp, "channel_id");
+
+        var resolvedProp = dProp.TryGetProperty("data", out var dataProp) &&
+                           dataProp.ValueKind == JsonValueKind.Object &&
+                           dataProp.TryGetProperty("resolved", out var resolved)
+            ? resolved
+            : default;
+        var authProp = resolvedProp.ValueKind == JsonValueKind.Object &&
+                       resolvedProp.TryGetProperty("authorize_data", out var authorizeData)
+            ? authorizeData
+            : default;
+
+        messageContext.Interaction = new QInteractionEvent
+        {
+            InteractionId = interactionId,
+            Type = TryGetOptionalInt(dProp, "type") ?? 0,
+            Scene = scene,
+            ChatType = TryGetOptionalInt(dProp, "chat_type"),
+            GroupOpenId = groupOpenId,
+            GroupMemberOpenId = groupMemberOpenId,
+            UserOpenId = userOpenId,
+            GuildId = guildId,
+            ChannelId = channelId,
+            ButtonId = resolvedProp.ValueKind == JsonValueKind.Object ? TryGetOptionalString(resolvedProp, "button_id") : null,
+            ButtonData = resolvedProp.ValueKind == JsonValueKind.Object ? TryGetOptionalString(resolvedProp, "button_data") : null,
+            FeatureId = resolvedProp.ValueKind == JsonValueKind.Object ? TryGetOptionalString(resolvedProp, "feature_id") : null,
+            MessageId = resolvedProp.ValueKind == JsonValueKind.Object ? TryGetOptionalString(resolvedProp, "message_id") : null,
+            FeedbackOpt = resolvedProp.ValueKind == JsonValueKind.Object ? TryGetOptionalString(resolvedProp, "feedback_opt") : null,
+            Checked = resolvedProp.ValueKind == JsonValueKind.Object ? TryGetOptionalInt(resolvedProp, "checked") : null,
+            AuthorizeScene = authProp.ValueKind == JsonValueKind.Object ? TryGetOptionalString(authProp, "opt_scene") : null,
+            AuthorizeScope = authProp.ValueKind == JsonValueKind.Object ? TryGetOptionalString(authProp, "scope") : null
+        };
+
+        if (!string.IsNullOrWhiteSpace(groupOpenId) && !string.IsNullOrWhiteSpace(groupMemberOpenId))
+        {
+            messageContext.MessageIdentity = new MessageIdentity(groupOpenId, MessageType.Channel);
+            messageContext.MessageUserIdentity = new MessageUserIdentity(messageContext.MessageIdentity, groupMemberOpenId);
+        }
+        else if (!string.IsNullOrWhiteSpace(userOpenId))
+        {
+            messageContext.MessageIdentity = new MessageIdentity(userOpenId, MessageType.Private);
+            messageContext.MessageUserIdentity = new MessageUserIdentity(messageContext.MessageIdentity, userOpenId);
+        }
+        else
+        {
+            messageContext.MessageIdentity = MessageIdentity.NoticeMessage;
+        }
+
+        messageContext.MessageId = interactionId;
+        messageContext.RawMessage = string.Empty;
+        messageContext.TextMessage = string.Empty;
+        messageContext.ReceivedTime = ParseTimestampOrDefault(dProp, DateTimeOffset.Now);
+        return true;
+    }
+
+    private static void PopulateRichFields(QMessageContext messageContext, JsonElement dProp)
+    {
+        messageContext.MessageTypeCode = TryGetOptionalInt(dProp, "message_type");
+
+        if (dProp.TryGetProperty("message_scene", out var sceneProp) && sceneProp.ValueKind == JsonValueKind.Object)
+        {
+            messageContext.MessageScene = ParseMessageScene(sceneProp);
+        }
+
+        if (dProp.TryGetProperty("attachments", out var attachmentsProp) && attachmentsProp.ValueKind == JsonValueKind.Array)
+        {
+            messageContext.Attachments = ParseAttachments(attachmentsProp);
+        }
+
+        if (dProp.TryGetProperty("ark_data", out var arkProp) && arkProp.ValueKind == JsonValueKind.Object)
+        {
+            messageContext.ArkData = ParseArkData(arkProp);
+        }
+
+        if (dProp.TryGetProperty("msg_elements", out var elementsProp) && elementsProp.ValueKind == JsonValueKind.Array)
+        {
+            messageContext.MsgElements = ParseMsgElements(elementsProp);
+        }
+
+        if (dProp.TryGetProperty("mentions", out var mentionsProp) && mentionsProp.ValueKind == JsonValueKind.Array)
+        {
+            messageContext.Mentions = ParseMentions(mentionsProp);
+        }
+    }
+
+    private static QMessageScene ParseMessageScene(JsonElement sceneProp)
+    {
+        var extList = new List<string>();
+        string? msgIdx = null;
+        string? refMsgIdx = null;
+
+        if (sceneProp.TryGetProperty("ext", out var extProp) && extProp.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in extProp.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String) continue;
+                var raw = item.GetString();
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                extList.Add(raw);
+
+                if (raw.StartsWith("msg_idx=", StringComparison.Ordinal))
+                {
+                    msgIdx = raw["msg_idx=".Length..];
+                }
+                else if (raw.StartsWith("ref_msg_idx=", StringComparison.Ordinal))
+                {
+                    refMsgIdx = raw["ref_msg_idx=".Length..];
+                }
+            }
+        }
+
+        return new QMessageScene
+        {
+            Source = TryGetOptionalString(sceneProp, "source"),
+            Ext = extList,
+            MsgIdx = msgIdx,
+            RefMsgIdx = refMsgIdx
+        };
+    }
+
+    private static List<QMessageAttachment> ParseAttachments(JsonElement attachmentsProp)
+    {
+        var list = new List<QMessageAttachment>();
+        foreach (var item in attachmentsProp.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var url = TryGetOptionalString(item, "url") ?? string.Empty;
+            list.Add(new QMessageAttachment
+            {
+                Url = url,
+                FileName = TryGetOptionalString(item, "filename"),
+                Width = TryGetOptionalInt(item, "width"),
+                Height = TryGetOptionalInt(item, "height"),
+                Size = TryGetOptionalInt64(item, "size"),
+                ContentType = TryGetOptionalString(item, "content_type"),
+                VoiceWavUrl = TryGetOptionalString(item, "voice_wav_url"),
+                AsrReferText = TryGetOptionalString(item, "asr_refer_text")
+            });
+        }
+
+        return list;
+    }
+
+    private static QArkData ParseArkData(JsonElement arkProp)
+    {
+        var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (arkProp.TryGetProperty("fields", out var fieldsProp) && fieldsProp.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in fieldsProp.EnumerateObject())
+            {
+                fields[prop.Name] = prop.Value.ValueKind == JsonValueKind.String
+                    ? prop.Value.GetString() ?? string.Empty
+                    : prop.Value.GetRawText();
+            }
+        }
+
+        return new QArkData
+        {
+            Prompt = TryGetOptionalString(arkProp, "prompt"),
+            ArkType = TryGetOptionalString(arkProp, "ark_type"),
+            ArkName = TryGetOptionalString(arkProp, "ark_name"),
+            Fields = fields
+        };
+    }
+
+    private static List<QMsgElement> ParseMsgElements(JsonElement elementsProp)
+    {
+        var list = new List<QMsgElement>();
+        foreach (var item in elementsProp.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+
+            var attachments = item.TryGetProperty("attachments", out var attProp) && attProp.ValueKind == JsonValueKind.Array
+                ? ParseAttachments(attProp)
+                : [];
+            var arkData = item.TryGetProperty("ark_data", out var arkProp) && arkProp.ValueKind == JsonValueKind.Object
+                ? ParseArkData(arkProp)
+                : null;
+            var nested = item.TryGetProperty("msg_elements", out var nestedProp) && nestedProp.ValueKind == JsonValueKind.Array
+                ? ParseMsgElements(nestedProp)
+                : [];
+
+            list.Add(new QMsgElement
+            {
+                MsgIdx = TryGetOptionalString(item, "msg_idx"),
+                MessageType = TryGetOptionalInt(item, "message_type"),
+                Content = TryGetOptionalString(item, "content"),
+                Attachments = attachments,
+                ArkData = arkData,
+                MsgElements = nested
+            });
+        }
+
+        return list;
+    }
+
+    private static List<QMentionUser> ParseMentions(JsonElement mentionsProp)
+    {
+        var list = new List<QMentionUser>();
+        foreach (var item in mentionsProp.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            list.Add(new QMentionUser
+            {
+                Id = TryGetOptionalString(item, "id"),
+                MemberOpenId = TryGetOptionalString(item, "member_openid"),
+                Username = TryGetOptionalString(item, "username"),
+                MemberNickname = TryGetOptionalString(item, "member_nickname"),
+                MemberRole = TryGetOptionalString(item, "member_role"),
+                IsBot = TryGetOptionalBool(item, "bot") ?? false,
+                IsYou = TryGetOptionalBool(item, "is_you") ?? false,
+                Scope = TryGetOptionalString(item, "scope")
+            });
+        }
+
+        return list;
     }
 
     private static string? TryGetOptionalString(JsonElement element, string propertyName)
@@ -204,6 +453,41 @@ public class QDispatcher : DispatcherBase<QMessageContext>
         }
 
         return prop.GetString();
+    }
+
+    private static int? TryGetOptionalInt(JsonElement element, string propertyName)
+    {
+        if (!element.TryGetProperty(propertyName, out var prop) || prop.ValueKind != JsonValueKind.Number)
+        {
+            return null;
+        }
+
+        return prop.TryGetInt32(out var val) ? val : null;
+    }
+
+    private static long? TryGetOptionalInt64(JsonElement element, string propertyName)
+    {
+        if (!element.TryGetProperty(propertyName, out var prop) || prop.ValueKind != JsonValueKind.Number)
+        {
+            return null;
+        }
+
+        return prop.TryGetInt64(out var val) ? val : null;
+    }
+
+    private static bool? TryGetOptionalBool(JsonElement element, string propertyName)
+    {
+        if (!element.TryGetProperty(propertyName, out var prop))
+        {
+            return null;
+        }
+
+        return prop.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => null
+        };
     }
 
     private static DateTimeOffset ParseTimestampOrDefault(JsonElement element, DateTimeOffset fallback)

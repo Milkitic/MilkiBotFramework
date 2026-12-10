@@ -31,12 +31,18 @@ public class MessageContext
 
     public MessageUserIdentity? MessageUserIdentity { get; set; }
     public MessageIdentity? MessageIdentity { get; set; }
+
+    /// <summary>
+    /// 指示入站事件是否应交给通知处理器。
+    /// </summary>
+    public virtual bool IsNotice => MessageIdentity?.MessageType == MessageType.Notice;
+
     public MessageAuthority Authority { get; set; }
     public DateTimeOffset ReceivedTime { get; set; }
 
     public CommandLineResult? CommandLineResult { get; set; }
 
-    public RichMessage GetRichMessage()
+    public virtual RichMessage GetRichMessage()
     {
         if (_richMessageConverter is IPlatformRichMessageConverterRouter router)
         {

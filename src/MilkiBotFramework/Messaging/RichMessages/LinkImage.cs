@@ -7,6 +7,11 @@ public class LinkImage : IRichMessage
 {
     public LinkImage(string uri) => Uri = uri;
     public string Uri { get; set; }
+    public string? FileName { get; set; }
+    public int? Width { get; set; }
+    public int? Height { get; set; }
+    public long? Size { get; set; }
+    public string? ContentType { get; set; }
 
     public async Task<MemoryImage> ToMemoryImageAsync(LightHttpClient client)
     {
