@@ -267,20 +267,30 @@ public class QQRichMessageTests
         Assert.Equal("stream-1", streamResult.Id);
         Assert.Equal("REFIDX_s1", streamResult.RefIdx);
 
-        await api.RespondInteractionAsync("inter-1", QInteractionResultCode.Success);
+        using var services = CreateServiceProvider();
+        var dispatcher = CreateDispatcher(services);
+        var interactionCtx = PopulateContext(services, dispatcher, """
+            {
+              "t": "INTERACTION_CREATE",
+              "id": "event-1",
+              "d": {
+                "id": "inter-1",
+                "type": 11,
+                "group_openid": "g-1",
+                "group_member_openid": "u-1"
+              }
+            }
+            """);
+        using var rawDocument = interactionCtx.RawJsonDocument;
+        var interaction = Assert.IsType<QInteractionEvent>(interactionCtx.Interaction);
+
+        await api.RespondInteractionAsync(interaction.InteractionId, QInteractionResultCode.Success);
         Assert.Contains(transport.Requests, r => r.Method == "PUT" && r.Url.EndsWith("/interactions/inter-1", StringComparison.Ordinal));
 
-        var interactionCtx = new QMessageContext(new DefaultRichMessageConverter())
-        {
-            PlatformId = PlatformIds.Qq,
-            EventType = "INTERACTION_CREATE",
-            MessageId = "inter-1",
-            MessageIdentity = new MessageIdentity("g-1", MessageType.Channel)
-        };
         await api.SendChannelMessageAsync("g-1", "已确认", null, interactionCtx, null);
         var replyCall = transport.Requests.Last();
         var replyJson = JsonNode.Parse(replyCall.Body!)!.AsObject();
-        Assert.Equal("inter-1", replyJson["event_id"]!.GetValue<string>());
+        Assert.Equal("event-1", replyJson["event_id"]!.GetValue<string>());
         Assert.Null(replyJson["msg_id"]);
     }
 
@@ -413,6 +423,7 @@ public class QQRichMessageTests
         Assert.True(dispatcher.CanDispatch(InboundMessage.FromRawText(interactionPayload)));
         var interCtx = PopulateContext(services, dispatcher, interactionPayload);
         Assert.Equal("inter-123", interCtx.Interaction?.InteractionId);
+        Assert.Equal("INTERACTION_CREATE:inter-123", interCtx.MessageId);
         Assert.Equal("cmd:go", interCtx.Interaction?.ButtonData);
         Assert.Equal("g-1", interCtx.MessageIdentity?.Id);
         Assert.Equal("u-1", interCtx.MessageUserIdentity?.UserId);

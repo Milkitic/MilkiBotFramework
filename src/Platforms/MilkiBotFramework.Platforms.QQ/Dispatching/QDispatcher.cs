@@ -82,7 +82,8 @@ public class QDispatcher : DispatcherBase<QMessageContext>
                     case "C2C_MESSAGE_CREATE":
                         return TryPopulateC2CMessageContext(messageContext, dProp, out failureReason);
                     case "INTERACTION_CREATE":
-                        return TryPopulateInteractionContext(messageContext, dProp, out failureReason);
+                        return TryPopulateInteractionContext(messageContext, dProp,
+                            TryGetOptionalString(rootElement, "id"), out failureReason);
                     case "GROUP_ADD_ROBOT":
                     case "GROUP_DEL_ROBOT":
                     case "FRIEND_ADD":
@@ -212,6 +213,7 @@ public class QDispatcher : DispatcherBase<QMessageContext>
 
     private static bool TryPopulateInteractionContext(QMessageContext messageContext,
         JsonElement dProp,
+        string? eventId,
         out string? failureReason)
     {
         failureReason = null;
@@ -275,7 +277,8 @@ public class QDispatcher : DispatcherBase<QMessageContext>
             messageContext.MessageIdentity = MessageIdentity.NoticeMessage;
         }
 
-        messageContext.MessageId = interactionId;
+        // 被动回复使用事件包的 ID，点击确认使用 Interaction.InteractionId。
+        messageContext.MessageId = string.IsNullOrWhiteSpace(eventId) ? $"INTERACTION_CREATE:{interactionId}" : eventId;
         messageContext.RawMessage = string.Empty;
         messageContext.TextMessage = string.Empty;
         messageContext.ReceivedTime = ParseTimestampOrDefault(dProp, DateTimeOffset.Now);
