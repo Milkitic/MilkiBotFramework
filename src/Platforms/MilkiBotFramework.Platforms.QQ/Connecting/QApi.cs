@@ -221,6 +221,15 @@ public partial class QApi : IPlatformMessageApi, IQGroupMemberApi
         await DeleteAsync(url, cancellationToken);
     }
 
+    /// <summary>通过群基本信息接口获取群名，需要开放平台白名单权限。</summary>
+    public async Task<string?> GetGroupNameAsync(string groupOpenId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(groupOpenId);
+        var url = $"https://{_transport.Host}/v2/groups/{Uri.EscapeDataString(groupOpenId)}/info";
+        var result = await GetAsync(url, null, cancellationToken);
+        return result["group_name"]?.GetValue<string>();
+    }
+
     /// <summary>
     /// 获取指定 QQ 群成员的信息（包括 <c>member_role</c>）。该接口通常需要开放平台白名单权限。
     /// </summary>

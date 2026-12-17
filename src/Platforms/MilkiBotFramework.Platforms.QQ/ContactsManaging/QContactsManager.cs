@@ -21,6 +21,8 @@ public sealed class QContactsManager : ContactsManagerBase
     private readonly BotTaskScheduler _botTaskScheduler;
     private readonly ILogger<QContactsManager> _logger;
     private int _memberApiUnavailable;
+    private int _groupInfoApiUnavailable;
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _nextNameLookup = new();
 
     public override string PlatformId => PlatformIds.Qq;
 
@@ -59,10 +61,40 @@ public sealed class QContactsManager : ContactsManagerBase
     public override async Task<ChannelInfoResult> TryGetOrAddChannelInfo(string channelId, string? subChannelId = null)
     {
         var baseResult = await base.TryGetOrAddChannelInfo(channelId, subChannelId);
-        if (baseResult.IsSuccess) return baseResult;
-
-        var channelInfo = ChannelMapping.GetOrAdd(channelId, static id => new ChannelInfo(id));
+        var channelInfo = baseResult.IsSuccess ? baseResult.ChannelInfo!
+            : ChannelMapping.GetOrAdd(channelId, static id => new ChannelInfo(id));
+        if (string.IsNullOrWhiteSpace(subChannelId))
+            await RefreshGroupNameAsync(channelInfo);
         return new ChannelInfoResult { IsSuccess = true, ChannelInfo = channelInfo };
+    }
+
+    private async Task RefreshGroupNameAsync(ChannelInfo channel)
+    {
+        if (_groupMemberApi == null || Volatile.Read(ref _groupInfoApiUnavailable) != 0) return;
+
+        var id = channel.ChannelId;
+        var now = DateTimeOffset.UtcNow;
+        var next = _nextNameLookup.GetOrAdd(id, DateTimeOffset.MinValue);
+        // 并发消息只触发一次查询。临时失败时保留旧群名，五分钟后再试。
+        if (next > now || !_nextNameLookup.TryUpdate(id, now.AddMinutes(5), next)) return;
+
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            var name = await _groupMemberApi.GetGroupNameAsync(id, timeout.Token);
+            if (string.IsNullOrWhiteSpace(name)) return;
+            channel.Name = name;
+            _nextNameLookup[id] = now.AddHours(1);
+        }
+        catch (QApiException ex) when (ex.Code == MissingPermissionCode)
+        {
+            if (Interlocked.Exchange(ref _groupInfoApiUnavailable, 1) == 0)
+                _logger.LogWarning("QQ 群基本信息接口需要白名单权限（11253），已停用群名查询。");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "获取 QQ 群 {GroupOpenId} 名称失败。", id);
+        }
     }
 
     public override async Task<MemberInfoResult> TryGetOrAddMemberInfo(string channelId, string userId, string? subChannelId = null)

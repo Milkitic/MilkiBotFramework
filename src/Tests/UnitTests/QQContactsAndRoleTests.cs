@@ -470,8 +470,33 @@ public class QQContactsAndRoleTests
         return new ContactsHarness(services, scheduler, manager);
     }
 
+    [Fact]
+    public async Task GroupNameIsCachedAndPermissionDenialStopsFurtherLookups()
+    {
+        var calls = 0;
+        var api = new FakeGroupMemberApi
+        {
+            GetNameHandler = id =>
+            {
+                calls++;
+                return id == "g1" ? "测试群" : throw new QApiException("11253", "no permission", HttpStatusCode.Forbidden);
+            }
+        };
+        await using var harness = CreateContactsHarness(api);
+        var manager = harness.Manager;
+        Assert.Equal("测试群", (await manager.TryGetOrAddChannelInfo("g1")).ChannelInfo!.Name);
+        Assert.Equal("测试群", (await manager.TryGetOrAddChannelInfo("g1")).ChannelInfo!.Name);
+        Assert.Null((await manager.TryGetOrAddChannelInfo("g2")).ChannelInfo!.Name);
+        Assert.Null((await manager.TryGetOrAddChannelInfo("g3")).ChannelInfo!.Name);
+        Assert.Equal(2, calls);
+    }
+
     private sealed class FakeGroupMemberApi : IQGroupMemberApi
     {
+        public Func<string, string?>? GetNameHandler { get; init; }
+        public Task<string?> GetGroupNameAsync(string groupOpenId, CancellationToken cancellationToken = default)
+            => Task.FromResult(GetNameHandler?.Invoke(groupOpenId));
+
         public int GetMemberCalls { get; private set; }
         public int GetMembersCalls { get; private set; }
 
