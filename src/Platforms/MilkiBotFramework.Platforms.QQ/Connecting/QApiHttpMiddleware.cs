@@ -1,177 +1,126 @@
-﻿using System.Text;
-using System.Text.Json.Nodes;
+using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Logging;
-using MilkiBotFramework.Connecting;
-using NSec.Cryptography;
+using Microsoft.AspNetCore.Http.Features;
 
 namespace MilkiBotFramework.Platforms.QQ.Connecting;
 
-public class QApiHttpMiddleware
+/// <summary>单例回调中间件，同一机器人复用一份签名密钥，随宿主释放。</summary>
+public sealed class QApiHttpMiddleware(QApiConnector connector) : IMiddleware, IDisposable
 {
-    private readonly RequestDelegate _next;
-    private readonly ILogger<QApiHttpMiddleware> _logger;
-    private readonly QApiConnector _qApiConnector;
-    private readonly QConnection _connection;
+    private readonly PathString _path = new(connector.BindingPath);
+    private readonly QWebhookSignature _signature = new(connector.Connection.ClientSecret!);
 
-    public QApiHttpMiddleware(RequestDelegate next, BotOptions botOptions,
-        IConnector connector, ILogger<QApiHttpMiddleware> logger)
+    public void Dispose() => _signature.Dispose();
+
+    internal static string GetCallbackPath(string? configured)
     {
-        _next = next;
-        _logger = logger;
-        _qApiConnector = (QApiConnector)connector;
-        _connection = ((QQBotOptions)botOptions).Connection;
+        if (string.IsNullOrWhiteSpace(configured)) return "/qq/callback";
+        var path = configured.Trim();
+        if (Uri.TryCreate(path, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http")
+            return PathString.FromUriComponent(uri).Value!;
+        return path.StartsWith('/') ? path : "/" + path;
     }
 
-    public async Task InvokeAsync(HttpContext context)
+    public async Task InvokeAsync(HttpContext context, RequestDelegate next)
     {
-        if (context.Request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase))
+        var request = context.Request;
+        var connection = connector.Connection;
+        if (connection.Mode != QEventMode.Webhook || !request.Path.Equals(_path))
         {
-            using var reader = new StreamReader(context.Request.Body, Encoding.UTF8, true, 1024, true);
-            var bodyStr = await reader.ReadToEndAsync();
-            var json = JsonNode.Parse(bodyStr);
-            if (json == null)
-            {
-                await _next(context);
-                return;
-            }
-
-            var dObject = json["d"];
-            if (dObject == null)
-            {
-                await _next(context);
-                return;
-            }
-
-            var op = (OpCode?)json["op"]?.GetValue<int>();
-            if (op == null)
-            {
-                await _next(context);
-                return;
-            }
-
-            var xSignature = context.Request.Headers["X-Signature-Ed25519"].FirstOrDefault();
-            var xTimestamp = context.Request.Headers["X-Signature-Timestamp"].FirstOrDefault();
-
-            // 验证签名
-            if (!VerifySignature(xSignature, xTimestamp, bodyStr))
-            {
-                _logger.LogWarning("Unauthorized: Invalid signature");
-                context.Response.StatusCode = 401;
-                await context.Response.WriteAsync("Unauthorized: Invalid signature");
-                return;
-            }
-
-            if (op == OpCode.Validate)
-            {
-                var plainToken = dObject["plain_token"]?.GetValue<string>() ?? bodyStr;
-                var eventTimespan = dObject["event_ts"]?.GetValue<string>();
-                // 生成签名
-                var generatedSignature = GenerateSignature(eventTimespan, plainToken);
-
-                await context.Response.WriteAsJsonAsync(new
-                {
-                    plain_token = plainToken,
-                    signature = generatedSignature
-                });
-            }
-
-            await _qApiConnector.HandleEventAsync(op.Value, json);
+            await next(context);
             return;
         }
 
-        await _next(context);
-    }
-
-    private bool VerifySignature(string? signature, string? timestamp, string body)
-    {
-        if (string.IsNullOrEmpty(signature) ||
-            string.IsNullOrEmpty(timestamp) ||
-            string.IsNullOrEmpty(_connection.ClientSecret))
+        if (!HttpMethods.IsPost(request.Method))
         {
-            return false;
+            context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
+            return;
         }
 
+        var appId = request.Headers["X-Bot-Appid"].ToString();
+        if (appId.Length > 0 && appId != connection.AppId)
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        // 在读取前限制 Kestrel 的请求体大小，包括分块传输；保留宿主更严格的限制。
+        if (request.ContentLength > QPayload.MaxBytes)
+        {
+            context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+            return;
+        }
+        var limit = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (limit is { IsReadOnly: false, MaxRequestBodySize: null or > QPayload.MaxBytes })
+            limit.MaxRequestBodySize = QPayload.MaxBytes;
+
+        // 验签使用原始字节，不经 StreamReader 的 BOM、换行或编码转换。
+        using var body = new MemoryStream();
+        await request.Body.CopyToAsync(body, context.RequestAborted);
+        var bytes = body.GetBuffer().AsMemory(0, (int)body.Length);
+        var headers = request.Headers;
+        var signed = headers.ContainsKey("X-Signature-Ed25519") || headers.ContainsKey("X-Signature-Timestamp");
+        if (signed && !_signature.Verify(headers["X-Signature-Timestamp"].ToString(),
+                bytes.Span, headers["X-Signature-Ed25519"].ToString()))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        QPayload payload;
         try
         {
-            // 1. 根据Bot Secret生成公钥
-            var publicKey = GeneratePublicKey(_connection.ClientSecret);
-
-            // 2. 解码签名
-            var sig = Convert.FromHexString(signature);
-            if (sig.Length != SignatureAlgorithm.Ed25519.SignatureSize || (sig[63] & 224) != 0)
-            {
-                return false;
-            }
-
-            // 3. 构建签名体 (timestamp + body)
-            var message = Encoding.UTF8.GetBytes(timestamp + body);
-
-            // 4. 验证签名
-            return SignatureAlgorithm.Ed25519.Verify(publicKey, message, sig);
+            payload = JsonSerializer.Deserialize<QPayload>(bytes.Span);
         }
-        catch
+        catch (JsonException)
         {
-            return false;
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            return;
         }
+
+        // 官方地址验证示例只携带 X-Bot-Appid。未签名请求仅能应答该类挑战。
+        if (!signed && (payload.Op != OpCode.Validate || appId.Length == 0))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        if (payload.Op == OpCode.Validate)
+        {
+            await RespondToChallengeAsync(context, payload.Data);
+            return;
+        }
+
+        if (!payload.IsEvent)
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            return;
+        }
+
+        var accepted = connector.Inbox.TryAccept(payload, Encoding.UTF8.GetString(bytes.Span), "qq-http");
+        await context.Response.WriteAsJsonAsync(new { op = (int)OpCode.HTTPCallbackACK, d = accepted ? 0 : 1 },
+            context.RequestAborted);
     }
 
-    private string GenerateSignature(string? timestamp, string content)
+    private async Task RespondToChallengeAsync(HttpContext context, JsonElement data)
     {
-        if (string.IsNullOrEmpty(timestamp) || string.IsNullOrEmpty(_connection.ClientSecret))
+        if (data.ValueKind != JsonValueKind.Object
+            || !data.TryGetProperty("plain_token", out var token) || token.ValueKind != JsonValueKind.String
+            || !data.TryGetProperty("event_ts", out var timestamp) || timestamp.ValueKind != JsonValueKind.String
+            || token.GetString() is not { Length: > 0 } plainToken
+            || timestamp.GetString() is not { Length: > 0 } eventTs
+            || !eventTs.All(char.IsAsciiDigit)
+            || !plainToken.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '=' or '+' or '/'))
         {
-            return string.Empty;
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            return;
         }
 
-        try
+        await context.Response.WriteAsJsonAsync(new
         {
-            // 1. 根据Bot Secret生成私钥
-            var privateKey = GeneratePrivateKey(_connection.ClientSecret);
-
-            // 2. 构建签名体 (timestamp + content)
-            var message = Encoding.UTF8.GetBytes(timestamp + content);
-
-            // 3. 生成Ed25519签名
-            var signature = SignatureAlgorithm.Ed25519.Sign(privateKey, message);
-
-            // 4. 转换为十六进制字符串
-            return Convert.ToHexString(signature).ToLower();
-        }
-        catch
-        {
-            return string.Empty;
-        }
-    }
-
-    private static Key GeneratePrivateKey(string botSecret)
-    {
-        var seed = botSecret;
-        const int Ed25519SeedSize = 32;
-
-        while (seed.Length < Ed25519SeedSize)
-        {
-            seed += seed;
-        }
-
-        var seedString = seed.Substring(0, Ed25519SeedSize);
-        byte[] seedBytes = Encoding.UTF8.GetBytes(seedString);
-
-        return Key.Import(SignatureAlgorithm.Ed25519, seedBytes, KeyBlobFormat.RawPrivateKey);
-    }
-
-    private static PublicKey GeneratePublicKey(string botSecret)
-    {
-        var seed = botSecret;
-        const int Ed25519SeedSize = 32;
-
-        while (seed.Length < Ed25519SeedSize)
-        {
-            seed += seed;
-        }
-
-        var seedBytes = Encoding.UTF8.GetBytes(seed[..32]);
-
-        using var key = Key.Import(SignatureAlgorithm.Ed25519, seedBytes, KeyBlobFormat.RawPrivateKey);
-        return key.PublicKey;
+            plain_token = plainToken,
+            signature = _signature.Sign(eventTs, plainToken)
+        }, context.RequestAborted);
     }
 }

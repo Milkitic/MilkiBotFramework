@@ -28,10 +28,16 @@ public static class BotBuilderExtensions
             .UseRichMessageConverter<QMessageConverter>();
 
         connection ??= ((QQBotOptions)builder.GetOptionInstance()).Connection;
-        builder.UseConnector<QApiConnector>(k =>
+        if (connection.Mode == QEventMode.WebSocket)
         {
-            k.Connection = connection;
-        });
+            builder.ConfigureServices(services => services.AddHostedService<QGatewayService>());
+        }
+        else
+        {
+            builder.ConfigureServices(services => services.AddSingleton<QApiHttpMiddleware>());
+        }
+
+        builder.UseConnector<QApiConnector>(connector => connector.Connection = connection);
 
         var ossOptions = ((QQBotOptions)builder.GetOptionInstance()).OssOptions;
 

@@ -154,6 +154,12 @@ namespace MilkiBotFramework.Aspnetcore
                     continue;
                 }
 
+                if (connector.HttpMiddlewareType is { } middlewareType)
+                {
+                    WebApp.UseMiddleware(middlewareType);
+                    continue;
+                }
+
                 WebApp.Use(async (context, next) =>
                 {
                     if (!context.Request.Path.Equals(connector.BindingPath, StringComparison.OrdinalIgnoreCase))

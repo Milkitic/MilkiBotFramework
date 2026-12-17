@@ -1,13 +1,6 @@
-﻿using Microsoft.AspNetCore.Builder;
-using MilkiBotFramework.Aspnetcore;
-using MilkiBotFramework.Platforms.QQ.Connecting;
+﻿using MilkiBotFramework.Aspnetcore;
 
 namespace MilkiBotFramework.Platforms.QQ;
 
-public class QBotBuilder : AspnetcoreBotBuilder
-{
-    protected override void ConfigureMiddleware(IServiceProvider serviceProvider)
-    {
-        WebApp.UseMiddleware<QApiHttpMiddleware>();
-    }
-}
+/// <summary>兼容已有的 QQ 应用。回调中间件由 UseQQ 注册的连接器提供。</summary>
+public class QBotBuilder : AspnetcoreBotBuilder;

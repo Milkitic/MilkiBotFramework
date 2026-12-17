@@ -94,10 +94,10 @@
 - [ ] 新增命令选择器的重写支持，为将来采用LLM function calling作尽早支持。
  
 **WIP:**
-- [ ] 内置QQ官方API
 - [ ] Discord API
 
 **FINISHED:**
+- [x] [QQ 官方 API，支持 Webhook 和 WebSocket](docs/qq-events.md)
 - [x] 基本框架功能
 - [x] 命令解析，自动识别负数，自动合并多个argument
 - [x] 简易session实现 (Reply并out一个IAsyncMessage)

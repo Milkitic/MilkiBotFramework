@@ -734,6 +734,18 @@ public partial class QApi : IPlatformMessageApi, IQGroupMemberApi
         return ex.Code is 50056 or 304036 or 40034127 or 40034124 or 304010 or 304017 or 40035002 or MediaImageQuotaExceededCode;
     }
 
+    internal async Task<Uri> GetGatewayAsync(CancellationToken cancellationToken)
+    {
+        var response = await GetAsync($"https://{_transport.Host}/gateway", null, cancellationToken);
+        if (!Uri.TryCreate(response["url"]?.GetValue<string>(), UriKind.Absolute, out var endpoint)
+            || endpoint.Scheme != Uri.UriSchemeWss)
+        {
+            throw new InvalidDataException("QQ 返回的网关地址不是有效的 WSS 地址。");
+        }
+
+        return endpoint;
+    }
+
     private async Task<JsonObject> GetAsync(string url, IReadOnlyDictionary<string, string>? queries, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

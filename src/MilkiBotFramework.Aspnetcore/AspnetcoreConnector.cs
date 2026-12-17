@@ -39,6 +39,8 @@ public class AspnetcoreConnector : IConnector
     public ConnectionType ConnectionType { get; set; }
     public string? TargetUri { get; set; }
     public virtual string? BindingPath { get; set; }
+    /// <summary>平台可提供专用的 HTTP 回调中间件，替代默认的原文转发。</summary>
+    public virtual Type? HttpMiddlewareType => null;
     public TimeSpan ErrorReconnectTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public TimeSpan MessageTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public Encoding? Encoding { get; set; }
