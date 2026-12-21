@@ -12,7 +12,11 @@ public partial class QApi
 {
     private const int DirectBinaryUploadLimitBytes = 5_000_000;
     private const int MediaImageQuotaExceededCode = 40035007;
+    internal const int MediaImageNotFoundCode = 40035008;
+    private static readonly TimeSpan ImmediateDeleteTimeout = TimeSpan.FromSeconds(10);
     private readonly ConcurrentDictionary<string, CachedMediaImage> _mediaImageCache = new(StringComparer.Ordinal);
+    private readonly object _inFlightMediaImagesLock = new();
+    private readonly Dictionary<string, int> _inFlightMediaImageCounts = new(StringComparer.Ordinal);
 
     /// <summary>
     /// 上传图片至 QQ 平台素材库（<c>/v2/media-images</c>），返回可用于 Markdown 的 <c>qqbot-media://</c> 链接与图片 ID。
@@ -29,7 +33,7 @@ public partial class QApi
             throw new ArgumentOutOfRangeException(nameof(imageBytes), "QQ 素材图片大小必须大于 0 且不超过 10MB。");
         }
 
-        return UploadMediaImageCoreAsync(imageBytes, fileName, contentType, cancellationToken);
+        return UploadMediaImageCoreAsync(imageBytes, fileName, contentType, useCache: true, cancellationToken);
     }
 
     /// <summary>
@@ -55,14 +59,14 @@ public partial class QApi
                     Url = QMemberRoleParser.GetOptionalString(obj["url"]) ?? string.Empty,
                     FileName = QMemberRoleParser.GetOptionalString(obj["file_name"]),
                     PreviewUrl = QMemberRoleParser.GetOptionalString(obj["preview_url"]),
-                    CreatedAt = obj["created_at"] is JsonValue c && c.TryGetValue<long>(out var cv) ? cv : 0,
-                    ExpiresAt = obj["expires_at"] is JsonValue e && e.TryGetValue<long>(out var ev) ? ev : 0
+                    CreatedAt = ParseOptionalInt64(obj["created_at"]),
+                    ExpiresAt = ParseOptionalInt64(obj["expires_at"])
                 });
             }
         }
 
         var nextCursor = QMemberRoleParser.GetOptionalString(result["next_cursor"]);
-        var total = result["total"] is JsonValue t && t.TryGetValue<int>(out var tv) ? tv : images.Count;
+        var total = ParseOptionalInt32(result["total"]) ?? images.Count;
         return new QMediaImagesPage
         {
             Images = images,
@@ -81,12 +85,213 @@ public partial class QApi
         var url = $"https://{_transport.Host}/v2/media-images/{Uri.EscapeDataString(imageId)}/delete";
         await DeleteAsync(url, cancellationToken);
 
+        RemoveCachedMediaImageById(imageId);
+        _mediaImageCleanupQueue?.TryCancel(imageId);
+    }
+
+    /// <summary>
+    /// 清空当前机器人素材库中的所有有效图片（跳过正在发送中的图片）。
+    /// </summary>
+    public Task<int> ClearAllMediaImagesAsync(CancellationToken cancellationToken = default)
+    {
+        return ClearAllMediaImagesAsync(olderThan: null, skipScheduled: false, scheduleRemaining: false, cancellationToken);
+    }
+
+    /// <summary>
+    /// 清理当前机器人素材库中创建时间早于指定时长（<paramref name="olderThan"/>）的图片（跳过正在发送中的图片）。
+    /// </summary>
+    public Task<int> ClearAllMediaImagesAsync(TimeSpan olderThan, CancellationToken cancellationToken = default)
+    {
+        return ClearAllMediaImagesAsync(olderThan, skipScheduled: false, scheduleRemaining: false, cancellationToken);
+    }
+
+    internal async Task<int> ClearAllMediaImagesAsync(
+        TimeSpan? olderThan,
+        bool skipScheduled,
+        bool scheduleRemaining,
+        CancellationToken cancellationToken = default)
+    {
+        var allImages = await ListAllMediaImagesAsync(cancellationToken);
+        if (allImages.Count == 0)
+        {
+            _mediaImageCache.Clear();
+            return 0;
+        }
+
+        var now = (_mediaImageCleanupQueue?.TimeProvider ?? TimeProvider.System).GetUtcNow();
+        long? cutoffUnixSeconds = olderThan is { } threshold && threshold > TimeSpan.Zero
+            ? (now - threshold).ToUnixTimeSeconds()
+            : null;
+
+        var deletedCount = 0;
+        var failedCount = 0;
+        foreach (var item in allImages)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (IsInFlightMediaImage(item.ImageId))
+            {
+                continue;
+            }
+
+            if (skipScheduled && _mediaImageCleanupQueue?.IsScheduled(item.ImageId) == true)
+            {
+                continue;
+            }
+
+            if (cutoffUnixSeconds.HasValue)
+            {
+                var createdAtSeconds = NormalizeUnixSeconds(item.CreatedAt);
+                if (createdAtSeconds <= 0)
+                {
+                    _logger.LogDebug("QQ 素材图片 {ImageId} 缺少有效创建时间，跳过按保留时长清理。", item.ImageId);
+                    continue;
+                }
+
+                if (createdAtSeconds > cutoffUnixSeconds.Value)
+                {
+                    if (scheduleRemaining && _mediaImageCleanupQueue != null)
+                    {
+                        var remaining = DateTimeOffset.FromUnixTimeSeconds(createdAtSeconds) + olderThan!.Value - now;
+                        _mediaImageCleanupQueue.ScheduleDelete(item.ImageId, remaining);
+                    }
+
+                    continue;
+                }
+            }
+
+            try
+            {
+                await DeleteMediaImageAsync(item.ImageId, cancellationToken);
+                deletedCount++;
+            }
+            catch (QApiException ex) when (ex.Code == MediaImageNotFoundCode)
+            {
+                RemoveCachedMediaImageById(item.ImageId);
+                _mediaImageCleanupQueue?.TryCancel(item.ImageId);
+                _logger.LogDebug("清理 QQ 素材图片 {ImageId} 时返回 40035008（已不存在），跳过。", item.ImageId);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                failedCount++;
+                _logger.LogWarning(ex, "清理 QQ 素材图片 {ImageId} 失败，将继续清理其余素材。", item.ImageId);
+            }
+        }
+
+        if (failedCount > 0)
+        {
+            _logger.LogWarning("QQ 素材库清理完成：成功删除 {DeletedCount} 张，失败 {FailedCount} 张。", deletedCount, failedCount);
+        }
+
+        return deletedCount;
+    }
+
+    private static long NormalizeUnixSeconds(long timestamp)
+    {
+        return timestamp >= 100_000_000_000L ? timestamp / 1000 : timestamp;
+    }
+
+    internal void RemoveCachedMediaImageById(string imageId)
+    {
         foreach (var entry in _mediaImageCache)
         {
             if (string.Equals(entry.Value.Result.ImageId, imageId, StringComparison.Ordinal))
             {
                 _mediaImageCache.TryRemove(entry);
             }
+        }
+    }
+
+    internal bool IsInFlightMediaImage(string imageId)
+    {
+        lock (_inFlightMediaImagesLock)
+        {
+            return _inFlightMediaImageCounts.TryGetValue(imageId, out var count) && count > 0;
+        }
+    }
+
+    private void TrackInFlightMediaImage(string imageId)
+    {
+        lock (_inFlightMediaImagesLock)
+        {
+            _inFlightMediaImageCounts[imageId] = _inFlightMediaImageCounts.TryGetValue(imageId, out var count)
+                ? count + 1
+                : 1;
+        }
+    }
+
+    private bool ReleaseInFlightMediaImage(string imageId)
+    {
+        lock (_inFlightMediaImagesLock)
+        {
+            if (!_inFlightMediaImageCounts.TryGetValue(imageId, out var count))
+            {
+                return false;
+            }
+
+            if (count <= 1)
+            {
+                _inFlightMediaImageCounts.Remove(imageId);
+                return true;
+            }
+
+            _inFlightMediaImageCounts[imageId] = count - 1;
+            return false;
+        }
+    }
+
+    private async Task FinalizeEphemeralMediaImagesAsync(List<string> imageIds, bool messageSent)
+    {
+        var readyToSchedule = new List<string>(imageIds.Count);
+        foreach (var imageId in imageIds)
+        {
+            if (ReleaseInFlightMediaImage(imageId))
+            {
+                readyToSchedule.Add(imageId);
+            }
+        }
+
+        if (readyToSchedule.Count == 0)
+        {
+            return;
+        }
+
+        var delay = messageSent
+            ? TimeSpan.FromSeconds(Math.Max(0, _richOptions.MediaImageDeleteDelaySeconds))
+            : TimeSpan.Zero;
+
+        if (_mediaImageCleanupQueue != null)
+        {
+            foreach (var imageId in readyToSchedule)
+            {
+                _mediaImageCleanupQueue.ScheduleDelete(imageId, delay);
+            }
+
+            return;
+        }
+
+        if (delay == TimeSpan.Zero && messageSent)
+        {
+            using var cts = new CancellationTokenSource(ImmediateDeleteTimeout);
+            foreach (var imageId in readyToSchedule)
+            {
+                try
+                {
+                    await DeleteMediaImageAsync(imageId, cts.Token);
+                }
+                catch (QApiException ex) when (ex.Code == MediaImageNotFoundCode)
+                {
+                    RemoveCachedMediaImageById(imageId);
+                    _logger.LogDebug("QQ 素材图片 {ImageId} 已不存在 (40035008)，跳过立即销毁。", imageId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "立即销毁 QQ 素材图片 {ImageId} 失败。", imageId);
+                }
+            }
+        }
+        else
+        {
+            _logger.LogDebug("未注册 QMediaImageCleanupQueue，跳过 {Count} 张 QQ 素材图片的延迟销毁调度。", readyToSchedule.Count);
         }
     }
 
@@ -251,10 +456,11 @@ public partial class QApi
     }
 
     private async Task<QMediaImageUploadResult> UploadMediaImageCoreAsync(byte[] imageBytes, string fileName, string contentType,
-        CancellationToken cancellationToken)
+        bool useCache, CancellationToken cancellationToken)
     {
         var (md5, sha1, _) = QImagePayloadHelper.ComputeHashes(imageBytes);
-        if (_mediaImageCache.TryGetValue(sha1, out var cached) &&
+        if (useCache &&
+            _mediaImageCache.TryGetValue(sha1, out var cached) &&
             DateTimeOffset.UtcNow < cached.ExpiresAt)
         {
             return cached.Result;
@@ -262,18 +468,18 @@ public partial class QApi
 
         try
         {
-            return await UploadMediaImageOnceAsync(imageBytes, fileName, contentType, md5, sha1, cancellationToken);
+            return await UploadMediaImageOnceAsync(imageBytes, fileName, contentType, md5, sha1, useCache, cancellationToken);
         }
         catch (QApiException ex) when (ex.Code == MediaImageQuotaExceededCode && _richOptions.AutoCleanupMediaImages)
         {
             _logger.LogWarning("QQ 素材库已达 100 张上限 (40035007)，正在清理最早素材后重试...");
             await CleanupOldestMediaImagesAsync(5, cancellationToken);
-            return await UploadMediaImageOnceAsync(imageBytes, fileName, contentType, md5, sha1, cancellationToken);
+            return await UploadMediaImageOnceAsync(imageBytes, fileName, contentType, md5, sha1, useCache, cancellationToken);
         }
     }
 
     private async Task<QMediaImageUploadResult> UploadMediaImageOnceAsync(byte[] imageBytes, string fileName, string contentType,
-        string md5, string sha1, CancellationToken cancellationToken)
+        string md5, string sha1, bool useCache, CancellationToken cancellationToken)
     {
         var prepareUrl = $"https://{_transport.Host}/v2/media-images/prepare";
         var preparePayload = new JsonObject
@@ -321,7 +527,7 @@ public partial class QApi
             throw new QApiException("QQ 素材完成响应缺少 url", null);
         }
 
-        if (uploaded.Ttl > 0)
+        if (useCache && uploaded.Ttl > 0)
         {
             var expiresAt = DateTimeOffset.UtcNow.AddSeconds(Math.Min(uploaded.Ttl, 12 * 60 * 60));
             _mediaImageCache[sha1] = new CachedMediaImage(uploaded, expiresAt);
@@ -330,16 +536,24 @@ public partial class QApi
         return uploaded;
     }
 
-    private async Task CleanupOldestMediaImagesAsync(int deleteCount, CancellationToken cancellationToken)
+    private async Task<List<QMediaImageItem>> ListAllMediaImagesAsync(CancellationToken cancellationToken)
     {
-        var allImages = new List<QMediaImageItem>();
+        var imagesById = new Dictionary<string, QMediaImageItem>(StringComparer.Ordinal);
         string? cursor = null;
         var seenCursors = new HashSet<string>(StringComparer.Ordinal);
 
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var page = await GetMediaImagesAsync(cursor, cancellationToken);
-            allImages.AddRange(page.Images);
+            foreach (var img in page.Images)
+            {
+                if (!string.IsNullOrWhiteSpace(img.ImageId))
+                {
+                    imagesById[img.ImageId] = img;
+                }
+            }
+
             if (string.IsNullOrEmpty(page.NextCursor) || !seenCursors.Add(page.NextCursor))
             {
                 break;
@@ -348,15 +562,51 @@ public partial class QApi
             cursor = page.NextCursor;
         }
 
+        return imagesById.Values.ToList();
+    }
+
+    private async Task CleanupOldestMediaImagesAsync(int deleteCount, CancellationToken cancellationToken)
+    {
+        var allImages = await ListAllMediaImagesAsync(cancellationToken);
         var toDelete = allImages
-            .Where(img => !string.IsNullOrWhiteSpace(img.ImageId))
+            .Where(img => !IsInFlightMediaImage(img.ImageId))
             .OrderBy(img => img.CreatedAt)
             .Take(deleteCount);
 
         foreach (var item in toDelete)
         {
-            await DeleteMediaImageAsync(item.ImageId, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await DeleteMediaImageAsync(item.ImageId, cancellationToken);
+            }
+            catch (QApiException ex) when (ex.Code == MediaImageNotFoundCode)
+            {
+                RemoveCachedMediaImageById(item.ImageId);
+                _mediaImageCleanupQueue?.TryCancel(item.ImageId);
+                _logger.LogDebug("清理最早 QQ 素材图片 {ImageId} 时返回 40035008（已不存在），跳过。", item.ImageId);
+            }
         }
+    }
+
+    private static long ParseOptionalInt64(JsonNode? node)
+    {
+        if (node is not JsonValue value) return 0;
+        if (value.TryGetValue<long>(out var number)) return number;
+        var text = value.ToString();
+        if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)) return parsed;
+        if (DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dto))
+            return dto.ToUnixTimeSeconds();
+        return 0;
+    }
+
+    private static int? ParseOptionalInt32(JsonNode? node)
+    {
+        if (node is not JsonValue value) return null;
+        if (value.TryGetValue<int>(out var number)) return number;
+        return int.TryParse(value.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            ? parsed
+            : null;
     }
 
     private Task<string> UploadViaOssAsync(IRichMessage imageMessage)

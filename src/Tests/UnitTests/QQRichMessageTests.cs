@@ -78,7 +78,11 @@ public class QQRichMessageTests
         var transport = new FakeQApiTransport();
         var options = new QQBotOptions
         {
-            RichMessageOptions = new QRichMessageOptions { AutoMarkdownMixedMessage = true }
+            RichMessageOptions = new QRichMessageOptions
+            {
+                AutoMarkdownMixedMessage = true,
+                MediaImageDeleteDelaySeconds = -1
+            }
         };
         var api = new QApi(transport, null, options, null);
 
@@ -152,7 +156,11 @@ public class QQRichMessageTests
         var transport = new FakeQApiTransport();
         var api = new QApi(transport, null, new QQBotOptions
         {
-            RichMessageOptions = new QRichMessageOptions { AutoMarkdownMixedMessage = true }
+            RichMessageOptions = new QRichMessageOptions
+            {
+                AutoMarkdownMixedMessage = true,
+                AutoCleanupMediaImages = false
+            }
         });
 
         if (mediaQuotaExceeded)

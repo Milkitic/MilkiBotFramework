@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using MilkiBotFramework.Connecting;
@@ -20,6 +21,7 @@ public partial class QApi : IPlatformMessageApi, IQGroupMemberApi
     private readonly IQApiTransport _transport;
     private readonly IObjectStorageProvider? _objectStorageProvider;
     private readonly QRichMessageOptions _richOptions;
+    private readonly QMediaImageCleanupQueue? _mediaImageCleanupQueue;
     private readonly ILogger<QApi> _logger;
     private readonly ConditionalWeakTable<MessageContext, ReplySequence> _replySequences = new();
 
@@ -28,18 +30,21 @@ public partial class QApi : IPlatformMessageApi, IQGroupMemberApi
     {
     }
 
+    [ActivatorUtilitiesConstructor]
     public QApi(
         LightHttpClient lightHttpClient,
         QApiConnector connector,
         QQBotOptions? botOptions,
         IObjectStorageProvider? objectStorageProvider = null,
-        ILogger<QApi>? logger = null)
+        ILogger<QApi>? logger = null,
+        QMediaImageCleanupQueue? mediaImageCleanupQueue = null)
         : this(
             new DefaultQApiTransport(lightHttpClient, connector),
             connector,
             botOptions,
             objectStorageProvider,
-            logger)
+            logger,
+            mediaImageCleanupQueue)
     {
     }
 
@@ -48,12 +53,14 @@ public partial class QApi : IPlatformMessageApi, IQGroupMemberApi
         QApiConnector? connector,
         QQBotOptions? botOptions = null,
         IObjectStorageProvider? objectStorageProvider = null,
-        ILogger<QApi>? logger = null)
+        ILogger<QApi>? logger = null,
+        QMediaImageCleanupQueue? mediaImageCleanupQueue = null)
     {
         _transport = transport;
         Connector = connector!;
         _objectStorageProvider = objectStorageProvider;
         _richOptions = botOptions?.RichMessageOptions ?? new QRichMessageOptions();
+        _mediaImageCleanupQueue = mediaImageCleanupQueue;
         _logger = logger ?? NullLogger<QApi>.Instance;
     }
 
@@ -386,32 +393,45 @@ public partial class QApi : IPlatformMessageApi, IQGroupMemberApi
         {
             var nonImageMediaParts = parts.Where(IsNonImageMedia).ToList();
             var markdownResult = string.Empty;
+            var ephemeralMediaImageIds = _richOptions.MediaImageDeleteDelaySeconds >= 0 ? new List<string>() : null;
+            var markdownSent = false;
             try
             {
-                var (markdownContent, forceVerifyImages) = await QMessagePayloadBuilder.BuildMarkdownContentAsync(
-                    parts.Where(p => !IsNonImageMedia(p)).ToList(),
-                    entityType,
-                    isExplicitMarkdown,
-                    _richOptions.ForceVerifyMarkdownImageResource,
-                    ResolveMarkdownImageUrlAsync,
-                    cancellationToken);
-
-                if (!string.IsNullOrWhiteSpace(markdownContent))
+                try
                 {
-                    var markdownObj = new JsonObject { ["content"] = markdownContent };
-                    if (forceVerifyImages)
-                    {
-                        markdownObj["force_verify_image_resource"] = true;
-                    }
+                    var (markdownContent, forceVerifyImages) = await QMessagePayloadBuilder.BuildMarkdownContentAsync(
+                        parts.Where(p => !IsNonImageMedia(p)).ToList(),
+                        entityType,
+                        isExplicitMarkdown,
+                        _richOptions.ForceVerifyMarkdownImageResource,
+                        (imagePart, ct) => ResolveMarkdownImageUrlAsync(imagePart, ephemeralMediaImageIds, ct),
+                        cancellationToken);
 
-                    var mdRequest = new JsonObject
+                    if (!string.IsNullOrWhiteSpace(markdownContent))
                     {
-                        ["msg_type"] = 2,
-                        ["markdown"] = markdownObj
-                    };
-                    AttachAuxFields(mdRequest, nonImageMediaParts.Count == 0 ? keyboardJson : null, referenceId, replyContext, messageId);
-                    var mdResult = await PostAsync(messageUrl, mdRequest, cancellationToken);
-                    markdownResult = mdResult.ToJsonString() + Environment.NewLine;
+                        var markdownObj = new JsonObject { ["content"] = markdownContent };
+                        if (forceVerifyImages)
+                        {
+                            markdownObj["force_verify_image_resource"] = true;
+                        }
+
+                        var mdRequest = new JsonObject
+                        {
+                            ["msg_type"] = 2,
+                            ["markdown"] = markdownObj
+                        };
+                        AttachAuxFields(mdRequest, nonImageMediaParts.Count == 0 ? keyboardJson : null, referenceId, replyContext, messageId);
+                        var mdResult = await PostAsync(messageUrl, mdRequest, cancellationToken);
+                        markdownSent = true;
+                        markdownResult = mdResult.ToJsonString() + Environment.NewLine;
+                    }
+                }
+                finally
+                {
+                    if (ephemeralMediaImageIds is { Count: > 0 })
+                    {
+                        await FinalizeEphemeralMediaImagesAsync(ephemeralMediaImageIds, markdownSent);
+                    }
                 }
             }
             catch (QApiException ex) when (!isExplicitMarkdown &&
@@ -588,7 +608,10 @@ public partial class QApi : IPlatformMessageApi, IQGroupMemberApi
         return await UploadBytesForFilesAsync(targetUrl, mediaType, bytes, fileName, cancellationToken);
     }
 
-    private async Task<string> ResolveMarkdownImageUrlAsync(IRichMessage imageMessage, CancellationToken cancellationToken)
+    private async Task<string> ResolveMarkdownImageUrlAsync(
+        IRichMessage imageMessage,
+        List<string>? ephemeralMediaImageIds,
+        CancellationToken cancellationToken)
     {
         if (imageMessage is LinkImage linkImage)
         {
@@ -628,7 +651,18 @@ public partial class QApi : IPlatformMessageApi, IQGroupMemberApi
 
         try
         {
-            var result = await UploadMediaImageCoreAsync(encoded.Bytes, encoded.FileName, encoded.ContentType, cancellationToken);
+            var result = await UploadMediaImageCoreAsync(
+                encoded.Bytes,
+                encoded.FileName,
+                encoded.ContentType,
+                useCache: ephemeralMediaImageIds == null,
+                cancellationToken);
+            if (ephemeralMediaImageIds != null && !string.IsNullOrWhiteSpace(result.ImageId))
+            {
+                TrackInFlightMediaImage(result.ImageId);
+                ephemeralMediaImageIds.Add(result.ImageId);
+            }
+
             return result.Url;
         }
         catch (Exception ex) when (strategy == QImageUploadStrategy.NativeFirst &&

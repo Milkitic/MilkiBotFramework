@@ -46,9 +46,19 @@ public class QRichMessageOptions
     public bool ForceVerifyMarkdownImageResource { get; set; } = false;
 
     /// <summary>
-    /// 使用 <c>/v2/media-images</c> 素材管理达到 100 张上限（错误码 40035007）时，是否自动清理最早的图片后重试。默认关闭。
+    /// 使用 <c>/v2/media-images</c> 素材管理达到 100 张上限（错误码 40035007）时，是否自动清理最早的图片后重试。默认开启。
     /// </summary>
-    public bool AutoCleanupMediaImages { get; set; }
+    public bool AutoCleanupMediaImages { get; set; } = true;
+
+    /// <summary>
+    /// Markdown 消息发送成功后，延迟销毁对应 <c>/v2/media-images</c> 素材的秒数。默认 600 秒（10 分钟）；设为 0 表示发送后立即销毁；设为负数表示禁用发送后自动销毁（同时允许复用素材缓存）。
+    /// </summary>
+    public int MediaImageDeleteDelaySeconds { get; set; } = 600;
+
+    /// <summary>
+    /// 机器人启动时，是否清理 <c>/v2/media-images</c> 中创建时间早于 <see cref="MediaImageDeleteDelaySeconds"/> 的历史素材（未到期的素材会自动补登记剩余倒计时）；当 <see cref="MediaImageDeleteDelaySeconds"/> 为 0 时清空全部已有素材，为负数时不清理。默认开启。
+    /// </summary>
+    public bool ClearMediaImagesOnStartup { get; set; } = true;
 }
 
 /// <summary>

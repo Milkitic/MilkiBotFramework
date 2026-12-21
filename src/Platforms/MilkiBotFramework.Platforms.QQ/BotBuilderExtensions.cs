@@ -19,6 +19,8 @@ public static class BotBuilderExtensions
             .ConfigureServices(k =>
             {
                 k.AddScoped(typeof(QMessageContext));
+                k.AddSingleton<QMediaImageCleanupQueue>();
+                k.AddHostedService<QMediaImageCleanupService>();
             })
             .UseCommandLineAnalyzer<CommandLineAnalyzer>(new DefaultParameterConverter())
             .UseContactsManager<QContactsManager>()
